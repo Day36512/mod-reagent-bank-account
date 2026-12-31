@@ -444,7 +444,7 @@ local DEFAULT_SCALE = 1.00
 local MAIN_FRAME_WIDTH = 740
 local MAIN_FRAME_HEIGHT = 600
 local QUICK_WITHDRAW_WIDTH = 470
-local ROW_COUNT = 15
+local ROW_COUNT = 15 -- Must match MAX_REAGENT_BANK_ITEMS_PER_PAGE on the server.
 local ROW_HEIGHT = 24
 local ROW_SPACING = 2
 local REQUEST_TIMEOUT_SECONDS = 8.0
@@ -3082,6 +3082,11 @@ function RB:RequestRoot()
     self:SendServerCommand("open")
 end
 
+-- Use the same view for the immediate server reply and any delayed refresh.
+function RB:BuildCategoryArgs(categoryId, page)
+    return tostring(categoryId) .. " " .. tostring(page or 0) .. " " .. self:GetItemSortMode()
+end
+
 function RB:RequestCategory(categoryId, page)
     self:HideWithdrawPrompt()
     self:HideDepositPreview()
@@ -3101,7 +3106,7 @@ function RB:RequestCategory(categoryId, page)
     local categoryName = category and category.name or "category"
 
     self:BeginBusy("request", "Loading " .. categoryName .. "...")
-    self:SendServerCommand("list " .. tostring(categoryId) .. " " .. tostring(page) .. " " .. self:GetItemSortMode())
+    self:SendServerCommand("list " .. self:BuildCategoryArgs(categoryId, page))
 end
 
 function RB:HideDepositPreview()
@@ -3226,7 +3231,7 @@ function RB:RunDeposit(scope, categoryId)
 
         self.mutationNeedsRefresh = "category"
         self:BeginBusy("mutation", "Depositing this category...")
-        self:SendServerCommand("deposit category " .. tostring(categoryId), { action = "deposit", source = "manual" })
+        self:SendServerCommand("deposit category " .. self:BuildCategoryArgs(categoryId, self.currentPage), { action = "deposit", source = "manual" })
         self:ScheduleRefresh(MUTATION_REFRESH_DELAY, "category", categoryId, self.currentPage or 0)
         return
     end
@@ -3283,7 +3288,7 @@ function RB:WithdrawCategory()
 
     self.mutationNeedsRefresh = "category"
     self:BeginBusy("mutation", "Withdrawing this category...")
-    self:SendServerCommand("withdraw category " .. tostring(self.currentCategoryId))
+    self:SendServerCommand("withdraw category " .. self:BuildCategoryArgs(self.currentCategoryId, self.currentPage))
     self:ScheduleRefresh(MUTATION_REFRESH_DELAY, "category", self.currentCategoryId, self.currentPage or 0)
 end
 
@@ -3409,7 +3414,7 @@ function RB:WithdrawItem(mode)
 
     self.mutationNeedsRefresh = "category"
     self:BeginBusy("mutation", "Withdrawing item...")
-    self:SendServerCommand("withdraw item " .. tostring(itemEntry) .. " " .. tostring(mode) .. " " .. tostring(categoryId) .. " " .. tostring(page))
+    self:SendServerCommand("withdraw item " .. tostring(itemEntry) .. " " .. tostring(mode) .. " " .. self:BuildCategoryArgs(categoryId, page))
 
     if optimisticAmount > 0 then
         self:ApplyOptimisticWithdraw(itemEntry, optimisticAmount)
@@ -3438,7 +3443,7 @@ function RB:WithdrawItemExact()
 
     self.mutationNeedsRefresh = "category"
     self:BeginBusy("mutation", "Withdrawing exact amount...")
-    self:SendServerCommand("withdraw item " .. tostring(itemEntry) .. " exact " .. tostring(amount) .. " " .. tostring(categoryId) .. " " .. tostring(page))
+    self:SendServerCommand("withdraw item " .. tostring(itemEntry) .. " exact " .. tostring(amount) .. " " .. self:BuildCategoryArgs(categoryId, page))
 
     if optimisticAmount > 0 then
         self:ApplyOptimisticWithdraw(itemEntry, optimisticAmount)
@@ -3598,7 +3603,7 @@ function RB:WithdrawItemExactFromPrompt(item, amount)
 
     self.mutationNeedsRefresh = "category"
     self:BeginBusy("mutation", "Withdrawing exact amount...")
-    self:SendServerCommand("withdraw item " .. tostring(itemEntry) .. " exact " .. tostring(amount) .. " " .. tostring(categoryId) .. " " .. tostring(page))
+    self:SendServerCommand("withdraw item " .. tostring(itemEntry) .. " exact " .. tostring(amount) .. " " .. self:BuildCategoryArgs(categoryId, page))
 
     if optimisticAmount > 0 then
         self:ApplyOptimisticWithdraw(itemEntry, optimisticAmount)
@@ -6870,8 +6875,12 @@ function RB:HandleError(errText)
     self:ClearBusy(errText, 1.00, 0.35, 0.35)
 end
 
+local function IsBankMessage(message)
+    return type(message) == "string" and string.sub(message, 1, 6) == "RBANK:"
+end
+
 function RB:HandleProtocol(message)
-    if type(message) ~= "string" or string.sub(message, 1, 6) ~= "RBANK:" then
+    if not IsBankMessage(message) then
         return false
     end
 
@@ -7166,18 +7175,11 @@ function RB:HandleProtocol(message)
     return true
 end
 
-local function SystemMessageFilter(chatFrame, event, message, ...)
-    if RB:HandleProtocol(message) then
-        return true
-    end
-
-    return false
-end
-
+-- Filters run once per chat frame. Only the controller should append items to the page.
 if ChatFrame_AddMessageEventFilter then
-    ChatFrame_AddMessageEventFilter("CHAT_MSG_SYSTEM", SystemMessageFilter)
-else
-    RB:RegisterEvent("CHAT_MSG_SYSTEM")
+    ChatFrame_AddMessageEventFilter("CHAT_MSG_SYSTEM", function(chatFrame, event, message)
+        return IsBankMessage(message)
+    end)
 end
 
 RB:InstallBankCountTooltipHooks()
@@ -7457,6 +7459,7 @@ RB:SetScript("OnEvent", function(self, event, ...)
 end)
 
 RB:RegisterEvent("ADDON_LOADED")
+RB:RegisterEvent("CHAT_MSG_SYSTEM")
 RB:RegisterEvent("PLAYER_LOGIN")
 RB:RegisterEvent("TRADE_SKILL_SHOW")
 RB:RegisterEvent("TRADE_SKILL_UPDATE")
