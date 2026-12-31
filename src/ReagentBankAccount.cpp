@@ -12,15 +12,16 @@
  *   .rbank preview deposit category <categoryId>
  *   .rbank check recipe <requestId> <itemEntry> <amountPerCraft> [itemEntry amountPerCraft ...]
  *   .rbank deposit all
- *   .rbank deposit category <categoryId>
+ *   .rbank deposit category <categoryId> [page] [sort]
  *   .rbank deposit item <itemEntry> <amount>
  *   .rbank deposit items <itemEntry> <amount> [itemEntry amount ...]
  *   .rbank withdraw all
- *   .rbank withdraw category <categoryId>
- *   .rbank withdraw item <itemEntry> <one|stack|all> [categoryId] [page]
- *   .rbank withdraw item <itemEntry> exact <amount> [categoryId] [page]
+ *   .rbank withdraw category <categoryId> [page] [sort]
+ *   .rbank withdraw item <itemEntry> <one|stack|all> [categoryId] [page] [sort]
+ *   .rbank withdraw item <itemEntry> exact <amount> [categoryId] [page] [sort]
  *   .rbank withdraw needed <itemEntry> <amount> [itemEntry amount ...]
  *
+ * Pages are zero-based. The optional sort uses the same modes as list.
  *
  * The matching addon listens for hidden RBANK:* system protocol lines.
  * Transaction details are emitted as:
@@ -128,6 +129,13 @@ namespace ReagentBank
         Name,
         AmountDesc,
         AmountAsc
+    };
+
+    struct CategoryView
+    {
+        uint32 Category = 0;
+        uint32 Page = 0;
+        SortMode Sort = SortMode::Id;
     };
 
     static constexpr uint32 MAX_REAGENT_BANK_STORED_AMOUNT = std::numeric_limits<uint32>::max();
@@ -247,6 +255,19 @@ namespace ReagentBank
         return SortMode::Id;
     }
 
+    // List and mutation replies use the same category, page and sort arguments.
+    static CategoryView ParseCategoryView(std::vector<std::string> const& tokens, std::size_t start)
+    {
+        CategoryView view;
+        if (tokens.size() > start)
+            TryParseUInt32(tokens[start], view.Category);
+        if (tokens.size() > start + 1)
+            TryParseUInt32(tokens[start + 1], view.Page);
+        if (tokens.size() > start + 2)
+            view.Sort = ParseSortMode(tokens[start + 2]);
+        return view;
+    }
+
     static bool TryParseItemAmountPairs(std::vector<std::string> const& tokens, std::size_t startIndex, std::vector<std::pair<uint32, uint32>>& pairs)
     {
         pairs.clear();
@@ -302,17 +323,12 @@ namespace ReagentBank
         return nullptr;
     }
 
-    static uint32 NormalizePage(uint32 page)
+    static uint32 NormalizePageSize(uint32 configured)
     {
-        return page > MAX_REAGENT_BANK_PAGE_NUMBER ? MAX_REAGENT_BANK_PAGE_NUMBER : page;
-    }
-
-    static uint32 GetPageSize()
-    {
-        if (g_reagentBankMaxItemsPerPage == 0)
+        if (configured == 0)
             return DEFAULT_REAGENT_BANK_ITEMS_PER_PAGE;
 
-        return std::min<uint32>(g_reagentBankMaxItemsPerPage, 50);
+        return std::min(configured, MAX_REAGENT_BANK_ITEMS_PER_PAGE);
     }
 
     static void GetStorageKeys(Player const* player, uint32& accountKey, uint32& guidKey)
@@ -343,15 +359,10 @@ namespace ReagentBank
     {
         g_reagentBankEnabled = sConfigMgr->GetOption<bool>("ReagentBankAccount.Enable", true);
         g_accountWideReagentBank = sConfigMgr->GetOption<bool>("ReagentBankAccount.AccountWide", false);
-        g_reagentBankMaxItemsPerPage = sConfigMgr->GetOption<uint32>("ReagentBankAccount.MaxItemsPerPage", DEFAULT_REAGENT_BANK_ITEMS_PER_PAGE);
+        g_reagentBankMaxItemsPerPage = NormalizePageSize(
+            sConfigMgr->GetOption<uint32>("ReagentBankAccount.MaxItemsPerPage", DEFAULT_REAGENT_BANK_ITEMS_PER_PAGE));
         g_reagentBankAutoMigrate = sConfigMgr->GetOption<bool>("ReagentBankAccount.AutoMigrate", true);
         g_reagentBankSharingEnabled = sConfigMgr->GetOption<bool>("ReagentBankAccount.EnableSharing", false);
-
-        if (g_reagentBankMaxItemsPerPage == 0)
-            g_reagentBankMaxItemsPerPage = DEFAULT_REAGENT_BANK_ITEMS_PER_PAGE;
-
-        if (g_reagentBankMaxItemsPerPage > 50)
-            g_reagentBankMaxItemsPerPage = 50;
     }
 
     static uint64 QueryUInt64(char const* sql)
@@ -909,33 +920,30 @@ namespace ReagentBank
         SendProtocol(handler, "RBANK:END:ROOT");
     }
 
-    static void SendCategory(ChatHandler* handler, Player const* player, uint32 category, uint32 requestedPage, SortMode sortMode = SortMode::Id)
+    static void SendCategory(ChatHandler* handler, Player const* player, CategoryView const& view)
     {
         if (!handler || !player)
             return;
 
-        CategoryInfo const* categoryInfo = GetCategory(category);
-        if (!categoryInfo)
+        if (!GetCategory(view.Category))
         {
             SendError(handler, "Unknown reagent category.");
             SendRoot(handler, player);
             return;
         }
 
-        uint32 typeCount = 0;
-        uint64 totalAmount = 0;
-        QueryCategoryTotals(player, category, typeCount, totalAmount);
-
         uint32 accountKey = 0;
         uint32 guidKey = 0;
         GetStorageKeys(player, accountKey, guidKey);
 
+        // Derive totals and page boundaries from the same rows, even during a bank update.
+        uint64 totalAmount = 0;
         std::vector<StoredItem> items;
         QueryResult result = CharacterDatabase.Query(
             "SELECT item_entry, item_subclass, amount "
             "FROM mod_reagent_bank_account "
             "WHERE account_id = {} AND guid = {} AND item_subclass = {}",
-            accountKey, guidKey, category);
+            accountKey, guidKey, view.Category);
 
         if (result)
         {
@@ -947,11 +955,14 @@ namespace ReagentBank
                 item.Amount = (*result)[2].Get<uint32>();
 
                 if (item.ItemEntry && item.Amount && IsCategory(item.ItemSubclass))
+                {
                     items.push_back(item);
+                    totalAmount += item.Amount;
+                }
             } while (result->NextRow());
         }
 
-        std::stable_sort(items.begin(), items.end(), [sortMode](StoredItem const& left, StoredItem const& right)
+        std::stable_sort(items.begin(), items.end(), [sortMode = view.Sort](StoredItem const& left, StoredItem const& right)
             {
                 if (sortMode == SortMode::AmountDesc)
                 {
@@ -977,26 +988,26 @@ namespace ReagentBank
                 return left.ItemEntry < right.ItemEntry;
             });
 
-        uint32 const pageSize = GetPageSize();
-        uint32 totalPages = typeCount == 0 ? 1 : ((typeCount + pageSize - 1) / pageSize);
-        uint32 page = NormalizePage(requestedPage);
-        if (page >= totalPages)
-            page = totalPages - 1;
-
-        uint32 offset = page * pageSize;
+        uint32 const pageSize = NormalizePageSize(g_reagentBankMaxItemsPerPage);
+        uint32 const typeCount = uint32(items.size());
+        uint32 const totalPages = typeCount ? 1 + (typeCount - 1) / pageSize : 1;
+        // Clamp before multiplying so every advertised page is reachable and the offset is in range.
+        uint32 const page = std::min(view.Page, totalPages - 1);
+        uint32 const offset = page * pageSize;
+        uint32 const count = std::min(pageSize, typeCount - offset);
 
         SendProtocol(handler, Acore::StringFormat(
             "RBANK:BEGIN:CATEGORY:{}:{}:{}:{}:{}:{}",
-            category,
+            view.Category,
             page,
             totalPages,
             typeCount,
             totalAmount,
-            SortModeToString(sortMode)));
+            SortModeToString(view.Sort)));
 
-        for (uint32 index = offset; index < items.size() && index < offset + pageSize; ++index)
+        for (uint32 index = 0; index < count; ++index)
         {
-            StoredItem const& item = items[index];
+            StoredItem const& item = items[offset + index];
             SendProtocol(handler, Acore::StringFormat("RBANK:ITEM:{}:{}", item.ItemEntry, item.Amount));
         }
 
@@ -1914,7 +1925,11 @@ namespace ReagentBank
 
     static void SendUsage(ChatHandler* handler)
     {
-        SendError(handler, "Usage: .rbank open | list <categoryId> [page] [id|name|amount|amount_asc] | preview deposit all|category <categoryId> | check recipe <requestId> <itemEntry> <amountPerCraft> [...] | deposit all|category <categoryId>|item <itemEntry> <amount>|items <itemEntry> <amount> [...] | withdraw all|category <categoryId>|item <itemEntry> <one|stack|all|exact <amount>>|needed <itemEntry> <amount> [...] | share [open|invite <name>|accept|decline|leave|kick <name>]");
+        SendError(handler, "Usage: .rbank open | list <categoryId> [page] [id|name|amount|amount_asc] "
+            "| preview deposit all|category <categoryId> | check recipe <requestId> <itemEntry> <amountPerCraft> [...] "
+            "| deposit all|category <categoryId> [page] [sort]|item <itemEntry> <amount>|items <itemEntry> <amount> [...] "
+            "| withdraw all|category <categoryId> [page] [sort]|item <itemEntry> <one|stack|all|exact <amount>> [categoryId] [page] [sort] "
+            "|needed <itemEntry> <amount> [...] | share [open|invite <name>|accept|decline|leave|kick <name>]");
     }
 }
 
@@ -1970,23 +1985,7 @@ private:
                 return true;
             }
 
-            uint32 category = 0;
-            if (!ReagentBank::TryParseUInt32(tokens[1], category) || !ReagentBank::IsCategory(category))
-            {
-                ReagentBank::SendError(handler, "Unknown reagent category.");
-                ReagentBank::SendRoot(handler, player);
-                return true;
-            }
-
-            uint32 page = 0;
-            if (tokens.size() >= 3 && !ReagentBank::TryParseUInt32(tokens[2], page))
-                page = 0;
-
-            ReagentBank::SortMode sortMode = ReagentBank::SortMode::Id;
-            if (tokens.size() >= 4)
-                sortMode = ReagentBank::ParseSortMode(tokens[3]);
-
-            ReagentBank::SendCategory(handler, player, category, page, sortMode);
+            ReagentBank::SendCategory(handler, player, ReagentBank::ParseCategoryView(tokens, 1));
             return true;
         }
 
@@ -2112,8 +2111,8 @@ private:
                     return true;
                 }
 
-                uint32 category = 0;
-                if (!ReagentBank::TryParseUInt32(tokens[2], category) || !ReagentBank::IsCategory(category))
+                auto const view = ReagentBank::ParseCategoryView(tokens, 2);
+                if (!ReagentBank::IsCategory(view.Category))
                 {
                     ReagentBank::SendError(handler, "Unknown reagent category.");
                     ReagentBank::SendRoot(handler, player);
@@ -2122,7 +2121,7 @@ private:
 
                 ReagentBank::ItemAmountMap deposited;
                 bool overflowed = false;
-                uint32 total = ReagentBank::Deposit(player, category, deposited, overflowed);
+                uint32 total = ReagentBank::Deposit(player, view.Category, deposited, overflowed);
 
                 ReagentBank::SendTransaction(handler, "deposit", deposited);
 
@@ -2135,7 +2134,7 @@ private:
                 else
                     ReagentBank::SendOk(handler, "No matching reagents were found in your bags.");
 
-                ReagentBank::SendCategory(handler, player, category, 0);
+                ReagentBank::SendCategory(handler, player, view);
                 return true;
             }
 
@@ -2244,8 +2243,8 @@ private:
                     return true;
                 }
 
-                uint32 category = 0;
-                if (!ReagentBank::TryParseUInt32(tokens[2], category) || !ReagentBank::IsCategory(category))
+                auto const view = ReagentBank::ParseCategoryView(tokens, 2);
+                if (!ReagentBank::IsCategory(view.Category))
                 {
                     ReagentBank::SendError(handler, "Unknown reagent category.");
                     ReagentBank::SendRoot(handler, player);
@@ -2254,7 +2253,7 @@ private:
 
                 bool stoppedForBagSpace = false;
                 ReagentBank::ItemAmountMap withdrawn;
-                uint32 total = ReagentBank::WithdrawCategory(player, category, stoppedForBagSpace, withdrawn);
+                uint32 total = ReagentBank::WithdrawCategory(player, view.Category, stoppedForBagSpace, withdrawn);
 
                 ReagentBank::SendTransaction(handler, "withdraw", withdrawn);
 
@@ -2265,7 +2264,7 @@ private:
                 else
                     ReagentBank::SendOk(handler, "No reagents were withdrawn.");
 
-                ReagentBank::SendCategory(handler, player, category, 0);
+                ReagentBank::SendCategory(handler, player, view);
                 return true;
             }
 
@@ -2285,12 +2284,11 @@ private:
                     return true;
                 }
 
-                uint32 returnCategory = 0;
-                uint32 returnPage = 0;
                 bool stoppedForBagSpace = false;
                 uint32 total = 0;
 
-                std::string modeText = ReagentBank::ToLower(tokens[3]);
+                std::string const modeText = ReagentBank::ToLower(tokens[3]);
+                auto const returnView = ReagentBank::ParseCategoryView(tokens, modeText == "exact" ? 5 : 4);
                 if (modeText == "exact")
                 {
                     if (tokens.size() < 5)
@@ -2306,11 +2304,6 @@ private:
                         return true;
                     }
 
-                    if (tokens.size() >= 6)
-                        ReagentBank::TryParseUInt32(tokens[5], returnCategory);
-                    if (tokens.size() >= 7)
-                        ReagentBank::TryParseUInt32(tokens[6], returnPage);
-
                     ReagentBank::ItemAmountMap withdrawn;
                     total = ReagentBank::WithdrawItemAmount(player, itemEntry, amount, stoppedForBagSpace, withdrawn);
                     ReagentBank::SendTransaction(handler, "withdraw", withdrawn);
@@ -2325,11 +2318,6 @@ private:
                         return true;
                     }
 
-                    if (tokens.size() >= 5)
-                        ReagentBank::TryParseUInt32(tokens[4], returnCategory);
-                    if (tokens.size() >= 6)
-                        ReagentBank::TryParseUInt32(tokens[5], returnPage);
-
                     ReagentBank::ItemAmountMap withdrawn;
                     total = ReagentBank::WithdrawItem(player, itemEntry, mode, stoppedForBagSpace, withdrawn);
                     ReagentBank::SendTransaction(handler, "withdraw", withdrawn);
@@ -2342,8 +2330,8 @@ private:
                 else
                     ReagentBank::SendOk(handler, "No item was withdrawn.");
 
-                if (returnCategory && ReagentBank::IsCategory(returnCategory))
-                    ReagentBank::SendCategory(handler, player, returnCategory, returnPage);
+                if (ReagentBank::IsCategory(returnView.Category))
+                    ReagentBank::SendCategory(handler, player, returnView);
                 else
                     ReagentBank::SendRoot(handler, player);
 

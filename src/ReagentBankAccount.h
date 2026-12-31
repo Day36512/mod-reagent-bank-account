@@ -6,8 +6,9 @@
 
 #include <cstdint>
 
-static constexpr uint32 DEFAULT_REAGENT_BANK_ITEMS_PER_PAGE = 12;
-static constexpr uint32 MAX_REAGENT_BANK_PAGE_NUMBER = 700;
+// The addon has a fixed number of rows. Keep this in sync with ROW_COUNT in ReagentBankUI.lua.
+static constexpr uint32 MAX_REAGENT_BANK_ITEMS_PER_PAGE = 15;
+static constexpr uint32 DEFAULT_REAGENT_BANK_ITEMS_PER_PAGE = MAX_REAGENT_BANK_ITEMS_PER_PAGE;
 
 extern uint32 g_reagentBankMaxItemsPerPage;
 extern bool g_accountWideReagentBank;

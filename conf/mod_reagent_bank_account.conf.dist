@@ -34,10 +34,11 @@ ReagentBankAccount.AutoMigrate = 1
 #
 #    ReagentBankAccount.MaxItemsPerPage
 #        Description: Number of stored item rows returned to the addon per category page.
-#                     Kept capped at 50 in C++ to avoid excessive chat protocol traffic.
-#        Default:     16
+#                     The addon displays 15 rows. The server accepts 1 to 15 and
+#                     uses 15 for zero or any value above 15.
+#        Default:     15
 #
-ReagentBankAccount.MaxItemsPerPage = 16
+ReagentBankAccount.MaxItemsPerPage = 15
 
 #
 #    ReagentBankAccount.EnableSharing
