@@ -7109,18 +7109,28 @@ function RB:HandleProtocol(message)
     end
 
     if recordType == "ITEM" and self.pendingView == "category" then
-        local itemEntry = tonumber(parts[3])
-        local amount = tonumber(parts[4]) or 0
-
-        if itemEntry and itemEntry > 0 then
-            self:CacheBankItemCount(itemEntry, amount)
+        local itemEntry = math.floor(tonumber(parts[3]) or 0)
+        local amount = math.floor(tonumber(parts[4]) or -1)
+        if itemEntry <= 0 or amount < 0 then
+            return true
         end
 
-        if itemEntry and itemEntry > 0 and amount > 0 then
-            table.insert(self.pendingItems, {
-                entry = math.floor(itemEntry),
-                amount = math.floor(amount),
-            })
+        self:CacheBankItemCount(itemEntry, amount)
+
+        -- ITEM reports an absolute count. Keep one row per entry in this page's server order.
+        for index, item in ipairs(self.pendingItems) do
+            if item.entry == itemEntry then
+                if amount == 0 then
+                    table.remove(self.pendingItems, index)
+                else
+                    item.amount = amount
+                end
+                return true
+            end
+        end
+
+        if amount > 0 then
+            table.insert(self.pendingItems, { entry = itemEntry, amount = amount })
         end
 
         return true
