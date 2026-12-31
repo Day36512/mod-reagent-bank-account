@@ -51,6 +51,7 @@
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "QuestDef.h"
 #include "ScriptMgr.h"
 #include "StringFormat.h"
 #include "WorldSession.h"
@@ -462,9 +463,41 @@ namespace ReagentBank
         LOG_INFO("module", "ReagentBankAccount: loaded {} reagent bank deposit exclusion item(s).", g_reagentBankDepositExclusions.size());
     }
 
-    static bool IsDepositExcluded(uint32 itemEntry)
+    using QuestItemSet = std::unordered_set<uint32>;
+
+    // Snapshot the depositing character's quests once per command, even for shared banks.
+    // Protect whole stacks until turn-in, including objectives already satisfied.
+    static QuestItemSet CollectActiveQuestItems(Player const& player)
     {
-        return itemEntry && g_reagentBankDepositExclusions.contains(itemEntry);
+        QuestItemSet items;
+        for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+        {
+            uint32 const questId = player.GetQuestSlotQuestId(slot);
+            if (!questId)
+                continue;
+
+            QuestStatus const status = player.GetQuestStatus(questId);
+            if (status != QUEST_STATUS_INCOMPLETE && status != QUEST_STATUS_COMPLETE)
+                continue;
+
+            Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+            if (!quest)
+                continue;
+
+            for (uint32 entry : quest->RequiredItemId)
+                if (entry)
+                    items.insert(entry);
+
+            for (uint32 entry : quest->ItemDrop)
+                if (entry)
+                    items.insert(entry);
+        }
+        return items;
+    }
+
+    static bool IsDepositExcluded(uint32 itemEntry, QuestItemSet const& questItems)
+    {
+        return g_reagentBankDepositExclusions.contains(itemEntry) || questItems.contains(itemEntry);
     }
 
     static bool IsValidCharacterName(std::string const& name)
@@ -1014,7 +1047,8 @@ namespace ReagentBank
         SendProtocol(handler, "RBANK:END:CATEGORY");
     }
 
-    static uint32 DepositFromSlot(Player* player, uint8 bagSlot, uint8 itemSlot, uint32 onlyCategory, std::map<uint32, StoredItem>& storedItems, ItemAmountMap& deposited, bool& overflowed)
+    static uint32 DepositFromSlot(Player* player, uint8 bagSlot, uint8 itemSlot, uint32 onlyCategory, QuestItemSet const& questItems,
+        std::map<uint32, StoredItem>& storedItems, ItemAmountMap& deposited, bool& overflowed)
     {
         Item* item = player->GetItemByPos(bagSlot, itemSlot);
         if (!item)
@@ -1025,7 +1059,7 @@ namespace ReagentBank
         if (!IsStorableReagent(item->GetTemplate(), itemEntry, itemSubclass))
             return 0;
 
-        if (IsDepositExcluded(itemEntry))
+        if (IsDepositExcluded(itemEntry, questItems))
             return 0;
 
         if (onlyCategory && itemSubclass != onlyCategory)
@@ -1062,6 +1096,7 @@ namespace ReagentBank
         if (!player)
             return 0;
 
+        QuestItemSet const questItems = CollectActiveQuestItems(*player);
         std::map<uint32, StoredItem> storedItems;
         LoadStoredItems(player, storedItems);
 
@@ -1069,7 +1104,7 @@ namespace ReagentBank
 
         for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
         {
-            uint32 const depositedFromSlot = DepositFromSlot(player, INVENTORY_SLOT_BAG_0, slot, onlyCategory, storedItems, deposited, overflowed);
+            uint32 const depositedFromSlot = DepositFromSlot(player, INVENTORY_SLOT_BAG_0, slot, onlyCategory, questItems, storedItems, deposited, overflowed);
             uint32 updatedTotal = 0;
             if (AddAmountChecked(totalDeposited, depositedFromSlot, updatedTotal))
                 totalDeposited = updatedTotal;
@@ -1088,7 +1123,7 @@ namespace ReagentBank
 
             for (uint32 slot = 0; slot < bag->GetBagSize(); ++slot)
             {
-                uint32 const depositedFromSlot = DepositFromSlot(player, bagSlot, uint8(slot), onlyCategory, storedItems, deposited, overflowed);
+                uint32 const depositedFromSlot = DepositFromSlot(player, bagSlot, uint8(slot), onlyCategory, questItems, storedItems, deposited, overflowed);
                 uint32 updatedTotal = 0;
                 if (AddAmountChecked(totalDeposited, depositedFromSlot, updatedTotal))
                     totalDeposited = updatedTotal;
@@ -1116,7 +1151,8 @@ namespace ReagentBank
     }
 
 
-    static uint32 PreviewDepositFromSlot(Player* player, uint8 bagSlot, uint8 itemSlot, uint32 onlyCategory, std::map<uint32, StoredItem>& simulatedStoredItems, ItemAmountMap& previewItems, bool& overflowed)
+    static uint32 PreviewDepositFromSlot(Player* player, uint8 bagSlot, uint8 itemSlot, uint32 onlyCategory, QuestItemSet const& questItems,
+        std::map<uint32, StoredItem>& simulatedStoredItems, ItemAmountMap& previewItems, bool& overflowed)
     {
         Item* item = player->GetItemByPos(bagSlot, itemSlot);
         if (!item)
@@ -1127,7 +1163,7 @@ namespace ReagentBank
         if (!IsStorableReagent(item->GetTemplate(), itemEntry, itemSubclass))
             return 0;
 
-        if (IsDepositExcluded(itemEntry))
+        if (IsDepositExcluded(itemEntry, questItems))
             return 0;
 
         if (onlyCategory && itemSubclass != onlyCategory)
@@ -1160,6 +1196,7 @@ namespace ReagentBank
         if (!player)
             return 0;
 
+        QuestItemSet const questItems = CollectActiveQuestItems(*player);
         std::map<uint32, StoredItem> simulatedStoredItems;
         LoadStoredItems(player, simulatedStoredItems);
 
@@ -1167,7 +1204,7 @@ namespace ReagentBank
 
         for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
         {
-            uint32 const previewedFromSlot = PreviewDepositFromSlot(player, INVENTORY_SLOT_BAG_0, slot, onlyCategory, simulatedStoredItems, previewItems, overflowed);
+            uint32 const previewedFromSlot = PreviewDepositFromSlot(player, INVENTORY_SLOT_BAG_0, slot, onlyCategory, questItems, simulatedStoredItems, previewItems, overflowed);
             uint32 updatedTotal = 0;
             if (AddAmountChecked(totalPreviewed, previewedFromSlot, updatedTotal))
                 totalPreviewed = updatedTotal;
@@ -1186,7 +1223,7 @@ namespace ReagentBank
 
             for (uint32 slot = 0; slot < bag->GetBagSize(); ++slot)
             {
-                uint32 const previewedFromSlot = PreviewDepositFromSlot(player, bagSlot, uint8(slot), onlyCategory, simulatedStoredItems, previewItems, overflowed);
+                uint32 const previewedFromSlot = PreviewDepositFromSlot(player, bagSlot, uint8(slot), onlyCategory, questItems, simulatedStoredItems, previewItems, overflowed);
                 uint32 updatedTotal = 0;
                 if (AddAmountChecked(totalPreviewed, previewedFromSlot, updatedTotal))
                     totalPreviewed = updatedTotal;
@@ -1212,6 +1249,7 @@ namespace ReagentBank
         if (!player || requestedItems.empty())
             return 0;
 
+        QuestItemSet const questItems = CollectActiveQuestItems(*player);
         std::map<uint32, StoredItem> storedItems;
         LoadStoredItems(player, storedItems);
 
@@ -1231,7 +1269,7 @@ namespace ReagentBank
             if (!IsStorableReagent(proto, itemEntry, itemSubclass))
                 continue;
 
-            if (IsDepositExcluded(itemEntry))
+            if (IsDepositExcluded(itemEntry, questItems))
                 continue;
 
             uint32 const availableInBags = player->GetItemCount(itemEntry, false);
